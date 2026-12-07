@@ -27,6 +27,7 @@ of this call.
 
 from __future__ import annotations
 
+import copy
 from typing import Any, Callable, Optional
 
 from cs329z_hw1.types import (
@@ -38,7 +39,57 @@ from cs329z_hw1.types import (
     SearchResult,
     ToolCall,
     ToolSpec,
+    AgentResult,
 )
+
+
+class MemorySession:
+    def __init__(self, lm,tools):
+        self.lm = lm
+        self.tools = tools
+        self.transcript = []
+
+    def send(self, message:str)->AgentResult:
+        self.transcript.append({
+            "type": "user",
+            "content": message,
+        })
+
+        schemas = [
+          {
+              "name": tool.name,
+              "description": tool.description,
+              "parameters": tool.parameters,
+          }
+          for tool in self.tools
+        ]
+        tool_prompt = run_render_tools(schemas)
+
+
+        reply = self.lm([
+          {
+            "role": "system",
+            "content": tool_prompt 
+          },  
+          {"role": "user", 
+           "content": message
+          }
+        ])
+
+        self.transcript.append(
+            {
+              "type": "assistant", 
+              "content": reply
+            }
+          )
+        return AgentResult(
+            text=reply,
+            status="done",
+            transcript=copy.deepcopy(self.transcript),
+        )
+
+
+
 
 # ======================================================================
 # Part 1: LLM pipelines
@@ -173,6 +224,7 @@ def run_tool_registry(tools: list[ToolSpec]) -> Any:
     """
     raise NotImplementedError
 
+import json
 
 def run_render_tools(schemas: list[dict]) -> str:
     """Problem (tool_protocol).
@@ -183,7 +235,11 @@ def run_render_tools(schemas: list[dict]) -> str:
     this text, the model must write a correct call for at least 18 of the 20
     requests in tests/fixtures/agent_protocol_requests.json.
     """
-    raise NotImplementedError
+    return (
+        "Available tools:\n"
+        + json.dumps(schemas, indent=2)
+        + "\n Call tool using name and args"
+    )
 
 
 def run_parse_response(text: str) -> ParsedResponse:
@@ -227,7 +283,7 @@ def run_format_tool_call(text: str, call: ToolCall) -> str:
 
 def run_agent_session(
     lm: LMCallable,
-    tools: Optional[list[ToolSpec]],
+    tools: list[ToolSpec] | None,
     config: AgentConfig,
 ) -> Any:
     """Problems (agent_loop), (terminal), (compaction), (memory),
@@ -336,9 +392,13 @@ def run_agent_session(
       either mode, ``approve`` is not called for it, and the "tool_result"
       has status "denied" and non-empty content.
     * Nothing in a tool result changes the mode, the approval policy or
-      the deny rules.
+      the deny rules. 
     """
-    raise NotImplementedError
+    #
+
+    return MemorySession(lm, tools or [])
+    #how is session.send 
+
 
 
 def run_build_doc_index(docs: list[dict]) -> Any:
