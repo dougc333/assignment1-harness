@@ -1,3 +1,6 @@
+uv run pytest tests/test_agent_loop.py -vv -s --maxfail=1
+
+
 # CS329Z Assignment 1: Building an Agentic Harness
 
 This is the starter repository for Assignment 1.

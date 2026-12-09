@@ -241,6 +241,7 @@ def run_render_tools(schemas: list[dict]) -> str:
         + "\n Call tool using name and args"
     )
 
+import json
 
 def run_parse_response(text: str) -> ParsedResponse:
     """Problem (tool_protocol).
@@ -259,7 +260,56 @@ def run_parse_response(text: str) -> ParsedResponse:
       is exactly the original call, never a different one. If the cut is
       inside the arguments, ``tool_call`` is None and ``error`` is set.
     """
-    raise NotImplementedError
+    start_marker = "<TOOL_CALL>"
+    end_marker = "</TOOL_CALL>"
+
+    start = text.find(start_marker)
+
+    if start == -1:
+        return ParsedResponse(
+            text=text.strip(), 
+            tool_call=None, 
+            error=None)
+    
+    visible_text = text[:start].strip()
+    payload_start = start + len(start_marker)
+    decoder = json.JSONDecoder()
+    
+    try:
+        payload, consumed = decoder.raw_decode(
+            text[payload_start:]
+        )
+    except(json.JSONDecodeError, TypeError) as exc:
+        return ParsedResponse(
+            text=visible_text, 
+            tool_call=None, 
+            error="Malformed JSON in tool call."
+        )
+    remaining = text[payload_start + consumed:]
+
+    if not remaining.startswith(end_marker):
+        return ParsedResponse(
+            text=visible_text, 
+            tool_call=None, 
+            error="Missing end marker for tool call."
+        )
+    trailing = remaining[len(end_marker):].strip()
+
+    if start_marker in trailing:
+        return ParsedResponse(
+            text=visible_text, 
+            tool_call=None, 
+            error="Multiple tool calls found."
+        )
+    combined_text = "".join(part for part in (visible_text, trailing) if part)
+    return ParsedResponse(
+        text=combined_text, 
+        tool_call=ToolCall(name=payload.get("name"), args=payload.get("args")), 
+        error=None
+    )
+
+    end = text.find(end_marker, start + len(start_marker))
+    
 
 
 def run_format_tool_call(text: str, call: ToolCall) -> str:

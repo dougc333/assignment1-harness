@@ -43,7 +43,10 @@ AUX = None
 def call(name: str, _say: str = "", **args) -> dict:
     """A script entry: one model reply that says ``_say`` and calls ``name``
     with ``args``."""
-    return {"text": _say, "tool_call": {"name": name, "args": args}}
+    return {
+        "text": _say, 
+        "tool_call": {"name": name, "args": args}
+    }
 
 
 def two_calls_reply() -> str:
@@ -78,6 +81,7 @@ def send(session, message: str) -> AgentResult:
     """session.send, with the checks every test relies on."""
     try:
         result = session.send(message)
+        
     except NotImplementedError:
         raise
     except Exception as exc:

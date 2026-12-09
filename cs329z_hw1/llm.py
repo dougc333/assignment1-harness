@@ -202,6 +202,7 @@ def _append_ledger(row: dict) -> None:
 
 def _validate_messages(messages: Sequence[Message]) -> None:
     if not isinstance(messages, (list, tuple)) or not messages:
+        #'role', 'content' VALID_ROLES = ("system", "user", "assistant")
         raise ValueError("messages must be a non-empty list of {'role', 'content'} dicts")
     for m in messages:
         if not isinstance(m, dict) or set(m) != {"role", "content"}:
@@ -449,6 +450,7 @@ class ScriptedLM:
         _validate_messages(messages)
         index = len(self.calls)
         self.calls.append(copy.deepcopy(list(messages)))
+        #count num times __call__ is called. 
         if index >= len(self.script):
             if not (self.repeat_last and self.script):
                 raise ScriptExhausted(
