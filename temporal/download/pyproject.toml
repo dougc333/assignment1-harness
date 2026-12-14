@@ -1,0 +1,21 @@
+[project]
+name = "enron-temporal-download"
+version = "0.1.0"
+description = "Durable Temporal workflow and FastAPI control plane for downloading the full CMU Enron corpus."
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "httpx>=0.28.0",
+    "temporalio>=1.10.0",
+    "uvicorn[standard]>=0.34.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

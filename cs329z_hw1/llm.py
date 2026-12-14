@@ -201,6 +201,7 @@ def _append_ledger(row: dict) -> None:
 
 
 def _validate_messages(messages: Sequence[Message]) -> None:
+    #print("teset agentic loop _validate_messages: messages=",messages)
     if not isinstance(messages, (list, tuple)) or not messages:
         #'role', 'content' VALID_ROLES = ("system", "user", "assistant")
         raise ValueError("messages must be a non-empty list of {'role', 'content'} dicts")
@@ -447,6 +448,7 @@ class ScriptedLM:
         self.replies: list[str] = []
 
     def __call__(self, messages: Sequence[Message]) -> str:
+        #print(f"LLM.Scdripted messages:{messages}")
         _validate_messages(messages)
         index = len(self.calls)
         self.calls.append(copy.deepcopy(list(messages)))

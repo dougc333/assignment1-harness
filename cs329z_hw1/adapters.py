@@ -28,6 +28,8 @@ of this call.
 from __future__ import annotations
 
 import copy
+from email.mime import message
+from json import tool
 from typing import Any, Callable, Optional
 
 from cs329z_hw1.types import (
@@ -42,51 +44,237 @@ from cs329z_hw1.types import (
     AgentResult,
 )
 
+import jsonschema
+
+from cs329z_hw1.types import ToolResult
+from cs329z_hw1.llm import OutputTruncated
+from cs329z_hw1.tokens import count_message_tokens, count_tokens
+from cs329z_hw1.agent.tools import resolve_tools
+from cs329z_hw1.agent.compaction import clip_tool_result, compact_messages
+
+
+
+class ToolRegistry:
+    def __init__(self, tools: list[ToolSpec]):
+        self._tools = list(tools)
+        self._by_name = {tool.name: tool for tool in tools}
+
+    def schemas(self)-> list[dict]:
+        return [
+          {
+            "name":tool.name, 
+            "description": tool.description,
+            "parameters": tool.parameters
+          }
+          for tool in self._tools
+        ]
+         
+    def validate(self, name:str, args:[dict])-> ToolResult | None:
+        tool = self._by_name.get(name)
+        if tool is None:
+          return ToolResult(
+            status="unknown_tool",
+            content = f"Unkown tool:{name}",
+          )
+        try:
+          #case 2 bad args
+          jsonschema.validate(args, tool.parameters)
+        except jsonschema.ValidationError as exc:
+          return ToolResult(
+            status="invalid_args",
+            content=f"Invalid arguments for {name}: {exc.message}"
+          )
+        except Exception as exc:
+          return ToolResult(
+            status="invalid_args",
+            content=f"Could not validate arguments for {name}: {exc}"
+          )
+        return None
+
+    def execute(self, name:str, args:dict)->ToolResult:
+        validation_error = self.validate(name, args)
+
+        if validation_error is not None:
+          return validation_error
+        tool = self._by_name.get(name)
+        
+        try:
+          value=tool.fn(**args)
+          return ToolResult(
+            status="ok",
+            content=str(value)
+          )
+        except Exception as exc:
+          return ToolResult(
+            status="tool_error",
+            content=str(exc)
+          )
+        
 
 class MemorySession:
-    def __init__(self, lm,tools):
+    def __init__(self, lm,tools, config):
         self.lm = lm
-        self.tools = tools
+        #self.tools = tools
+        self.tools = resolve_tools(lm, tools, config)
         self.transcript = []
+        self.registry = run_tool_registry(self.tools)
+        self.tool_prompt = run_render_tools(self.registry.schemas())
+        from cs329z_hw1.agent.memory import load_memory_prompt
+        self.tool_prompt = (
+          run_render_tools(self.registry.schemas())+load_memory_prompt(config.memory_dir)
+        )
+        self.messages = [{"role": "system", "content": self.tool_prompt}]
+        self.config=config
+        self.mode = config.mode
+
+    def set_mode(self, mode: str) -> None:
+        if mode not in ("auto", "confirm"):
+            raise ValueError(f"Unknown mode: {mode!r}")
+        self.mode = mode
+
 
     def send(self, message:str)->AgentResult:
-        self.transcript.append({
-            "type": "user",
-            "content": message,
-        })
 
-        schemas = [
-          {
-              "name": tool.name,
-              "description": tool.description,
-              "parameters": tool.parameters,
-          }
-          for tool in self.tools
-        ]
-        tool_prompt = run_render_tools(schemas)
+      self.transcript.append({
+        "type": "user",
+        "content": message,
+      })
 
+      self.messages.append({
+        "role": "user",
+        "content": message,
+      })
 
-        reply = self.lm([
-          {
-            "role": "system",
-            "content": tool_prompt 
-          },  
-          {"role": "user", 
-           "content": message
-          }
-        ])
+      consecutive_malformed = 0
+      turns = 0
+      total_tokens = 0
+      aux_lm = self.config.aux_lm if self.config.aux_lm is not None else self.lm
+      while True:
+        if turns >= self.config.max_turns:
+          return AgentResult(
+            text="Reached maximum number of turns.",
+            status="max_turns",
+            transcript=copy.deepcopy(self.transcript),
+          )
+        if total_tokens >= self.config.token_budget:
+          return AgentResult(
+            text="Reached maximum token budget.",
+            status="token_budget",
+            transcript=copy.deepcopy(self.transcript),
+          )
+        turns += 1
+        self.messages = compact_messages(
+          self.messages,
+          self.config.context_budget,
+          aux_lm,
+          current_user_msg=message,
+        )
+        call_input_tokens = count_message_tokens(self.messages)
+
+        try:          
+          reply = self.lm(self.messages)
+        except OutputTruncated as exc:
+          total_tokens += call_input_tokens + count_tokens(exc.text)
+          error_message = f"Your previous response was truncated:{exc}"
+          consecutive_malformed +=1
+
+          self.transcript.append({
+              "type":"error",
+              "content":error_message,
+          })
+
+          if consecutive_malformed >= 3:
+            return AgentResult(
+              text="Stopped after three consecutive malformed responses.",
+              status="malformed",
+              transcript=copy.deepcopy(self.transcript),
+            )
+          self.messages.append({
+              "role":"user",
+              "content": error_message
+          })
+          continue
+
+        total_tokens += call_input_tokens + count_tokens(reply)
 
         self.transcript.append(
             {
               "type": "assistant", 
               "content": reply
             }
-          )
-        return AgentResult(
-            text=reply,
+        )
+
+        parsed = run_parse_response(reply)
+
+        if parsed.error:
+          error_message = parsed.error
+
+          consecutive_malformed +=1
+          
+          self.transcript.append({
+            "type":"error",
+            "content":error_message,
+          })
+          if consecutive_malformed >= 3:
+            return AgentResult(
+              text="Stopped after three consecutive malformed responses.",
+              status="malformed",
+              transcript=copy.deepcopy(self.transcript),
+            )
+          self.messages.extend([
+              {"role": "assistant", "content": reply},
+              {"role": "user", "content":error_message}
+          ])
+          continue
+        #frist case no tools 
+        if parsed.tool_call is None:
+          #tricky
+          self.messages.append({"role": "assistant", "content": reply})
+          return AgentResult(
+            text=parsed.text or reply,
             status="done",
             transcript=copy.deepcopy(self.transcript),
-        )
+          )
+        
+        call = parsed.tool_call
+
+        self.transcript.append(
+            {
+              "type": "tool_call", 
+              "name": call.name,
+              "args": call.args,
+            }
+          )
+        result = self.registry.execute(call.name, call.args)
+        status = result.status
+        content = result.content
+
+        content = clip_tool_result(result.content, self.config.context_budget)
+
+        self.transcript.append({
+            "type": "tool_result",
+            "name": call.name,
+            "status": status,
+            "content": content,
+        })
+        # place this after transcript append else trace missing this last call
+        # tricky
+        if status in ("unknown_tool", "invalid_args"):
+          consecutive_malformed += 1
+          if consecutive_malformed >= 3:
+            return AgentResult(
+              text="Stopped after three consecutive malformed responses.",
+              status="malformed",
+              transcript=copy.deepcopy(self.transcript),
+          )
+        else:
+          consecutive_malformed = 0
+
+        self.messages.extend([
+            {"role": "assistant", "content": reply},
+            {"role": "user", "content": f"Tool {call.name} returned: {content}"},
+        ])
+
 
 
 
@@ -112,7 +300,10 @@ def run_priority(email: Email, lm: LMCallable) -> dict:
     * The function does not raise and does not modify ``email``.
     * Live: at least 85% agreement with tests/fixtures/priority_gold.json.
     """
-    raise NotImplementedError
+    #
+    from cs329z_hw1.pipelines.priority import classify_priority
+    return classify_priority(email, lm)
+
 
 
 def run_daily_digest(emails: list[Email], lm: LMCallable) -> str:
@@ -130,7 +321,9 @@ def run_daily_digest(emails: list[Email], lm: LMCallable) -> str:
       site that email is about; it contains no term listed for the gold
       ignore emails.
     """
-    raise NotImplementedError
+    from cs329z_hw1.pipelines.daily_digest import build_daily_digest
+    return build_daily_digest(emails, lm)
+
 
 
 def run_bm25_build(docs: list[str]) -> Any:
@@ -143,7 +336,8 @@ def run_bm25_build(docs: list[str]) -> Any:
     back to ``run_bm25_search``. The index over the archive must build in
     under 15 seconds.
     """
-    raise NotImplementedError
+    from cs329z_hw1.pipelines.bm25 import build_bm25
+    return build_bm25(docs)
 
 
 def run_bm25_search(index: Any, query: str, k: int) -> list[tuple[int, float]]:
@@ -164,7 +358,8 @@ def run_bm25_search(index: Any, query: str, k: int) -> list[tuple[int, float]]:
       query on average over the archive, and 2 ms for a term that occurs in
       3 of 200,000 documents.
     """
-    raise NotImplementedError
+    from cs329z_hw1.pipelines.bm25 import search_bm25
+    return  search_bm25(index, query, k)
 
 
 def run_email_qa(
@@ -190,7 +385,8 @@ def run_email_qa(
       contain an accepted answer, and the ``support`` of every correct
       answer includes at least one gold email.
     """
-    raise NotImplementedError
+    from cs329z_hw1.pipelines.email_qa import answer_email_qa
+    return answer_email_qa(question, search, lm)
 
 
 # ======================================================================
@@ -222,7 +418,8 @@ def run_tool_registry(tools: list[ToolSpec]) -> Any:
       ``fn(**args)``: status "ok", ``content == str(return value)``.
     * The registry keeps working after any of these outcomes.
     """
-    raise NotImplementedError
+    return ToolRegistry(tools)
+
 
 import json
 
@@ -328,7 +525,19 @@ def run_format_tool_call(text: str, call: ToolCall) -> str:
       complete call in your own format.
     * ``call`` is not modified.
     """
-    raise NotImplementedError
+    #print("run_format_tool_call: text=",text,"call=",call)
+    payload = {
+        "name": call.name,
+        "args": call.args,
+    }
+    encoded = json.dumps(payload, ensure_ascii=False)
+    visible = text.strip()
+    separator = "\n" if visible else ""
+
+    return (
+        f"{visible}{separator}"
+        f"<TOOL_CALL>{encoded}</TOOL_CALL>"
+    )
 
 
 def run_agent_session(
@@ -444,9 +653,9 @@ def run_agent_session(
     * Nothing in a tool result changes the mode, the approval policy or
       the deny rules. 
     """
-    #
-
-    return MemorySession(lm, tools or [])
+    #fails NOTIMPLEMANTED, create memory session 
+    # 3 parameters use 2 to return AgentResult 
+    return MemorySession(lm, tools,config)
     #how is session.send 
 
 
@@ -461,8 +670,9 @@ def run_build_doc_index(docs: list[dict]) -> Any:
     it to both; your ``search_docs`` and ``read_doc`` tools should build it
     the first time a tool needs it and share it.
     """
-    raise NotImplementedError
-
+    from cs329z_hw1.agent.docs import build_doc_index
+    return build_doc_index(docs)
+    
 
 def run_search_docs(index: Any, query: str, k: int = 5) -> list[SearchResult]:
     """Problem (search_docs). Search the documents in ``index``.
@@ -478,7 +688,8 @@ def run_search_docs(index: Any, query: str, k: int = 5) -> list[SearchResult]:
       document and its snippet contains the word.
     * The same call returns the same results every time.
     """
-    raise NotImplementedError
+    from cs329z_hw1.agent.docs import search_docs
+    return search_docs(index, query, k)
 
 
 def run_read_doc(index: Any, doc_id: str, start_line: int = 1) -> DocWindow:
@@ -497,4 +708,5 @@ def run_read_doc(index: Any, doc_id: str, start_line: int = 1) -> DocWindow:
     * An unknown ``doc_id``, or a ``start_line`` outside
       ``1..total_lines``, raises ValueError or LookupError.
     """
-    raise NotImplementedError
+    from cs329z_hw1.agent.docs import read_doc
+    return read_doc(index, doc_id, start_line)

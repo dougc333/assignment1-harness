@@ -39,10 +39,15 @@ AUX = None
 
 # ------------------------------------------------------------- helpers ----
 
-
+# the dict is correctly formatted for the model to parse, 
+# but the model does not see it: it is the return value of the model call, 
+# not the model's reply. The model sees only the string in _say.
 def call(name: str, _say: str = "", **args) -> dict:
     """A script entry: one model reply that says ``_say`` and calls ``name``
     with ``args``."""
+
+    #print("test_agent_loop call: name=",name, " _say:",_say, " args:",args)
+    #print("test_agent_loop  tool_call:", {"name": name, "args": args})
     return {
         "text": _say, 
         "tool_call": {"name": name, "args": args}
@@ -69,10 +74,24 @@ def malformed(kind: str):
 
 MALFORMED_KINDS = ["unparseable", "unknown_tool", "invalid_args"]
 
-
-def make_session(lm, fx=None, **config):
+# return an AgentSession and fx, fixture tools
+# fixture tools is interesting
+#fx= FixtureTools(tools=[ToolSpec(name='echo', description='Return the given text unchanged.', 
+# parameters={'type': 'object', 'properties': 
+#   {'text': {'type': 'string', 'description': 'The text to return.'}}, 
+#   'required': ['text'], 'additionalProperties': False}, fn=<function make_fixture_tools.<locals>.echo at 0x10958bb60>, read_only=True), 
+# ToolSpec(name='add', description='Add two numbers and return their sum.', 
+# parameters={'type': 'object', 'properties': {'a': {'type': 'number', 'description': 'The first number.'}, 'b': {'type': 'number', 'description': 'The second number.'}}, 'required': ['a', 'b'], 'additionalProperties': False}, fn=<function make_fixture_tools.<locals>.add at 0x10958ada0>, read_only=True), 
+# ToolSpec(name='lookup', description='Look up one entry in the office directory. The keys are: hq_address (street address of headquarters), it_helpdesk (phone extension of the IT helpdesk), payroll_cutoff (monthly payroll cutoff date), guest_wifi (guest network name and password), parking_office (location of the parking office).', parameters={'type': 'object', 'properties': {'key': {'type': 'string', 'enum': ['hq_address', 'it_helpdesk', 'payroll_cutoff', 'guest_wifi', 'parking_office'], 'description': 'The directory key to look up.'}}, 'required': ['key'], 'additionalProperties': False}, fn=<function make_fixture_tools.<locals>.lookup at 0x10958aa30>, read_only=True), 
+# ToolSpec(name='fail', description='Always raises an error. It exists to test error handling and takes no arguments.', parameters={'type': 'object', 'properties': {}, 'required': [], 'additionalProperties': False}, fn=<function make_fixture_tools.<locals>.fail at 0x10958a980>, read_only=True), 
+# ToolSpec(name='slow', description='Wait for the given number of seconds, then report how long it waited.', parameters={'type': 'object', 'properties': {'seconds': {'type': 'number', 'minimum': 0, 'maximum': 5, 'description': 'How long to wait, in seconds (0 to 5).'}}, 'required': ['seconds'], 'additionalProperties': False}, fn=<function make_fixture_tools.<locals>.slow at 0x10958ab90>, read_only=True), ToolSpec(name='big_output', description='Return n_lines lines of numbered filler text, one line per number.', parameters={'type': 'object', 'properties': {'n_lines': {'type': 'integer', 'minimum': 0, 'description': 'How many lines to return.'}}, 'required': ['n_lines'], 'additionalProperties': False}, fn=<function make_fixture_tools.<locals>.big_output at 0x10958aae0>, read_only=True), 
+# ToolSpec(name='write_note', description='Save a text note to the notebook. This changes stored data.', parameters={'type': 'object', 'properties': {'text': {'type': 'string', 'description': 'The text of the note.'}}, 'required': ['text'], 'additionalProperties': False}, fn=<function make_fixture_tools.<locals>.write_note at 0x10958a770>, read_only=False)], calls=[], notes=[])
+# there are 7 tools, echo, add, lookup, fail, slow, big_output, write_note on the first call. 
+def make_session(lm, fx=None, **config)-> tuple[adapters.AgentSession, object]:
+    
     fx = fx if fx is not None else make_fixture_tools()
     config.setdefault("aux_lm", AUX)
+    #fails on adapters.run_agent_session we need to return session and fx for the contract
     session = adapters.run_agent_session(lm, fx.tools, AgentConfig(**config))
     return session, fx
 
@@ -80,8 +99,8 @@ def make_session(lm, fx=None, **config):
 def send(session, message: str) -> AgentResult:
     """session.send, with the checks every test relies on."""
     try:
-        result = session.send(message)
-        
+        #print("test_agent_loop.py send: session=",session, " message:",message )
+        result = session.send(message)   
     except NotImplementedError:
         raise
     except Exception as exc:
@@ -94,6 +113,7 @@ def send(session, message: str) -> AgentResult:
         f"send must return a cs329z_hw1.types.AgentResult, got {type(result).__name__}"
     )
     assert isinstance(result.text, str), f"AgentResult.text must be a str, got {result.text!r}"
+    #result.status=done
     return result
 
 
@@ -129,6 +149,7 @@ def test_plain_answer(scripted):
     answer in AgentResult.text, and a transcript of one user event and one
     assistant event holding the raw reply."""
     lm = scripted(["The office opens at 8 am."])
+    # fails on make_session
     session, fx = make_session(lm)
     result = send(session, "When does the office open?")
 
@@ -167,7 +188,12 @@ def test_tool_call_then_answer(scripted):
     """One tool call, then an answer. The tool runs once with the scripted
     arguments, its output appears in the next model call, and the transcript
     records user, assistant, tool_call, tool_result, assistant."""
+    #print("\n\n;;;;; startscripted")
+       
     lm = scripted([call("lookup", "Looking it up.", key="it_helpdesk"), "It is extension 4410."])
+    #print("\n\n end scripted ;;;;;") 
+    #the call is supposed to specify the tool the call from above not all the toools
+
     session, fx = make_session(lm)
     result = send(session, "What is the helpdesk extension?")
 
