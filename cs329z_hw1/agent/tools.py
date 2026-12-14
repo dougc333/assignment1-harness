@@ -7,6 +7,7 @@ from cs329z_hw1 import data
 from cs329z_hw1.cardinal import cardinal_spec
 from cs329z_hw1.pipelines.bm25 import build_bm25, search_bm25
 from cs329z_hw1.pipelines.daily_digest import build_daily_digest
+from cs329z_hw1.agent.docs import build_doc_index, read_doc as read_window, search_docs as search_index
 from cs329z_hw1.pipelines.email_qa import answer_email_qa
 from cs329z_hw1.types import AgentConfig, LMCallable, ToolSpec
 from cs329z_hw1.agent.terminal import make_terminal_tool
@@ -28,6 +29,19 @@ def _get_email_store() -> tuple[list[dict], dict[str, dict], Any]:
             _EMAIL_CACHE["by_id"] = by_id
             _EMAIL_CACHE["index"] = index
         return _EMAIL_CACHE["emails"], _EMAIL_CACHE["by_id"], _EMAIL_CACHE["index"]
+
+
+# Same idea for the company documents: build the index once, on first use.
+_DOC_LOCK = threading.Lock()
+_DOC_CACHE: dict[str, Any] = {}
+MAX_DOC_RESULTS = 8  # snippets are up to 150 tokens each
+
+
+def _get_doc_index() -> Any:
+    with _DOC_LOCK:
+        if "index" not in _DOC_CACHE:
+            _DOC_CACHE["index"] = build_doc_index(data.load_docs())
+        return _DOC_CACHE["index"]
 
 
 def make_ask_user_tool(config: AgentConfig) -> ToolSpec:
@@ -106,15 +120,20 @@ def build_cardinal_tools(lm: LMCallable, config: AgentConfig) -> list[ToolSpec]:
         day_emails = data.emails_on(date)
         return build_daily_digest(day_emails, aux_lm)
 
-    # Placeholders for Problems 9 & 10
     def search_docs(query: str, k: int = 5) -> str:
-        raise NotImplementedError("search_docs not implemented yet")
+        hits = search_index(_get_doc_index(), query, min(k, MAX_DOC_RESULTS))
+        if not hits:
+            return "No matching documents found."
+        return "\n\n".join(
+            f"{h['doc_id']} | {h['title']} | from line {h['start_line']}\n{h['snippet']}" for h in hits
+        )
 
     def read_doc(doc_id: str, start_line: int = 1) -> str:
-        raise NotImplementedError("read_doc not implemented yet")
-
-    def run_terminal(cmd: str) -> str:
-        raise NotImplementedError("run_terminal not implemented yet")
+        window = read_window(_get_doc_index(), doc_id, start_line)
+        header = f"{doc_id}: lines {window['start_line']}-{window['end_line']} of {window['total_lines']}"
+        if window["end_line"] < window["total_lines"]:
+            header += f" (continue from start_line={window['end_line'] + 1})"
+        return f"{header}\n{window['text']}"
 
     return [
         cardinal_spec(
@@ -146,11 +165,6 @@ def build_cardinal_tools(lm: LMCallable, config: AgentConfig) -> list[ToolSpec]:
             "read_doc",
             "Read a window of lines from one Cardinal Energy document by doc_id and start_line.",
             read_doc,
-        ),
-        cardinal_spec(
-            "run_terminal",
-            "Run a shell command in the workspace (contains emails.jsonl and docs/). Use python3 -c '...' instead of here-documents.",
-            run_terminal,
         ),
         make_terminal_tool(config),
         *make_memory_tools(config),

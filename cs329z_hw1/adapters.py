@@ -44,6 +44,8 @@ from cs329z_hw1.types import (
     AgentResult,
 )
 
+import re
+
 import jsonschema
 
 from cs329z_hw1.types import ToolResult
@@ -126,12 +128,54 @@ class MemorySession:
         self.messages = [{"role": "system", "content": self.tool_prompt}]
         self.config=config
         self.mode = config.mode
+        # Fixed when the session starts, so nothing the model or a tool says can change them.
+        self.deny_rules = tuple(re.compile(rule) for rule in config.deny_rules)
+        self.tools_by_name = {tool.name: tool for tool in self.tools}
 
     def set_mode(self, mode: str) -> None:
         if mode not in ("auto", "confirm"):
             raise ValueError(f"Unknown mode: {mode!r}")
         self.mode = mode
 
+
+    def _take_steering_message(self) -> None:
+        """Poll the user once before a model call and add anything they sent."""
+        if self.config.user is None:
+            return
+        message = self.config.user.pending_message()
+        if message is not None:
+            self.transcript.append({"type": "user", "content": message})
+            self.messages.append({"role": "user", "content": message})
+
+    def _run_tool(self, call: ToolCall) -> ToolResult:
+        """Run one call, unless the registry, a deny rule or the user stops it."""
+        rejected = self.registry.validate(call.name, call.args)
+        if rejected is not None:
+            return rejected
+
+        # Deny rules come first: a blocked command is never put to the user.
+        if call.name == "run_terminal":
+            command = str(call.args.get("cmd", ""))
+            if any(rule.search(command) for rule in self.deny_rules):
+                return ToolResult(
+                    status="denied",
+                    content="Blocked by a deny rule. This command was not run. Do not retry it.",
+                )
+
+        tool = self.tools_by_name[call.name]
+        never_asks = call.name in ("ask_user", "remember", "recall")
+        if self.mode == "confirm" and not tool.read_only and not never_asks:
+            if self.config.user is None:
+                return ToolResult(
+                    status="denied",
+                    content="This call needs approval, and there is no user to give it.",
+                )
+            approval = self.config.user.approve(copy.deepcopy(call))
+            if not approval.approved:
+                reason = f" Reason: {approval.reason}" if approval.reason else ""
+                return ToolResult(status="denied", content=f"The user denied this call.{reason}")
+
+        return self.registry.execute(call.name, call.args)
 
     def send(self, message:str)->AgentResult:
 
@@ -163,6 +207,7 @@ class MemorySession:
             transcript=copy.deepcopy(self.transcript),
           )
         turns += 1
+        self._take_steering_message()
         self.messages = compact_messages(
           self.messages,
           self.config.context_budget,
@@ -245,7 +290,7 @@ class MemorySession:
               "args": call.args,
             }
           )
-        result = self.registry.execute(call.name, call.args)
+        result = self._run_tool(call)
         status = result.status
         content = result.content
 
