@@ -3,6 +3,17 @@ import { Download, ExternalLink, Play, RefreshCw, Square } from 'lucide-react';
 import { api } from '../api';
 import type { HealthInfo, WorkflowItem } from '../types';
 
+const formatDuration = (ms: number) => {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(Math.floor(s / 3600))}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}`;
+};
+
+const elapsed = (wf: WorkflowItem, now: number) =>
+  wf.start_time
+    ? formatDuration((wf.close_time ? Date.parse(wf.close_time) : now) - Date.parse(wf.start_time))
+    : '—';
+
 interface Props {
   health: HealthInfo | null;
   onRefreshHealth: () => void;
@@ -27,13 +38,14 @@ export const DownloadPipelineTab: React.FC<Props> = ({
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState('');
 
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+
   const loadList = async () => {
     try {
       const res = await api.listDownloads();
       setWorkflows(res.workflows);
-      if (!activeId && res.workflows.length > 0) {
-        setActiveId(res.workflows[0].workflow_id);
-      }
+      setActiveId((current) => current ?? res.workflows[0]?.workflow_id ?? null);
       setError('');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -44,15 +56,26 @@ export const DownloadPipelineTab: React.FC<Props> = ({
     void loadList();
   }, []);
 
+  // Ignore a stale detail response for a previously selected run.
+  const wf = activeWf?.workflow_id === activeId ? activeWf : null;
+  // The list lags behind Temporal, so the polled detail wins for the selected run.
+  const rows = wf
+    ? workflows.some((w) => w.workflow_id === wf.workflow_id)
+      ? workflows.map((w) => (w.workflow_id === wf.workflow_id ? wf : w))
+      : [wf, ...workflows]
+    : workflows;
+  const running = rows.find((w) => w.status === 'RUNNING');
+  const isRunning = wf?.status === 'RUNNING';
+
   useEffect(() => {
     if (!activeId) return;
     let alive = true;
     const poll = async () => {
       try {
-        const wf = await api.getDownload(activeId);
+        const detail = await api.getDownload(activeId);
         if (!alive) return;
-        setActiveWf(wf);
-        if (wf.status !== 'RUNNING') {
+        setActiveWf(detail);
+        if (detail.status !== 'RUNNING') {
           onRefreshHealth();
           void loadList();
         }
@@ -61,12 +84,25 @@ export const DownloadPipelineTab: React.FC<Props> = ({
       }
     };
     void poll();
-    const timer = window.setInterval(poll, 1200);
+    // A finished run no longer changes; stop polling it.
+    if (wf && !isRunning) {
+      return () => {
+        alive = false;
+      };
+    }
+    const timer = window.setInterval(poll, 1000);
     return () => {
       alive = false;
       window.clearInterval(timer);
     };
-  }, [activeId]);
+  }, [activeId, wf !== null, isRunning]);
+
+  useEffect(() => {
+    if (!running) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 500);
+    return () => window.clearInterval(timer);
+  }, [running?.workflow_id]);
 
   const handleStart = async () => {
     setStarting(true);
@@ -89,14 +125,19 @@ export const DownloadPipelineTab: React.FC<Props> = ({
     }
   };
 
-  const handleCancel = async () => {
-    if (!activeId) return;
-    await api.cancelDownload(activeId);
-    void loadList();
+  const handleCancel = async (workflowId: string) => {
+    setCancellingId(workflowId);
+    setError('');
+    try {
+      await api.cancelDownload(workflowId);
+    } catch (err) {
+      setCancellingId(null);
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
-  const prog = activeWf?.progress ?? {};
-  const pct = Math.min(100, Math.max(0, prog.percent ?? (activeWf?.status === 'COMPLETED' ? 100 : 0)));
+  const prog = wf?.progress ?? {};
+  const pct = Math.min(100, Math.max(0, prog.percent ?? (wf?.status === 'COMPLETED' ? 100 : 0)));
 
   return (
     <div className="pipeline-stack">
@@ -139,7 +180,7 @@ export const DownloadPipelineTab: React.FC<Props> = ({
         <div className="checkbox-row">
           <label><input type="checkbox" checked={extractEmails} onChange={(e) => setExtractEmails(e.target.checked)} /> Unpack uncompressed emails &amp; build SQLite/FTS5 review index</label>
           <label><input type="checkbox" checked={verifyTar} onChange={(e) => setVerifyTar(e.target.checked)} /> Verify tar.gz &amp; count mailboxes</label>
-          <label><input type="checkbox" checked={forceRedownload} onChange={(e) => setForceRedownload(e.target.checked)} /> Force re-download</label>
+          <label><input type="checkbox" checked={forceRedownload} onChange={(e) => setForceRedownload(e.target.checked)} /> Force re-download (identical content is still not stored twice)</label>
           <label className="test-mode-toggle">
             <input type="checkbox" checked={testMode} onChange={(e) => setTestMode(e.target.checked)} />
             Quick Test Mode (synthetic 200+ email Enron tar.gz — runs in ~2s offline)
@@ -149,11 +190,23 @@ export const DownloadPipelineTab: React.FC<Props> = ({
         <div className="action-row">
           <button
             className="btn-primary"
-            disabled={starting || !health?.temporal_connected}
+            disabled={starting || !!running || !health?.temporal_connected}
             onClick={handleStart}
           >
             <Play size={14} /> {starting ? 'Starting Workflow...' : 'Start Temporal Workflow'}
           </button>
+          {running && (
+            <>
+              <button
+                className="btn-danger"
+                disabled={cancellingId === running.workflow_id}
+                onClick={() => void handleCancel(running.workflow_id)}
+              >
+                <Square size={13} /> {cancellingId === running.workflow_id ? 'Cancelling...' : 'Cancel Crawl'}
+              </button>
+              <span className="muted">Running for {elapsed(running, now)}</span>
+            </>
+          )}
           {health?.index_ready && (
             <button className="btn-secondary" onClick={onOpenReviewer}>
               Open Uncompressed Email Reviewer →
@@ -162,27 +215,34 @@ export const DownloadPipelineTab: React.FC<Props> = ({
         </div>
       </div>
 
-      {activeWf && (
+      {wf && (
         <div className="panel">
           <div className="panel-head">
             <div>
-              <h3>Active Workflow: <code className="mono">{activeWf.workflow_id}</code></h3>
+              <h3>{isRunning ? 'Active' : 'Selected'} Workflow: <code className="mono">{wf.workflow_id}</code></h3>
               <span className="muted">
-                Stage: <strong>{prog.stage ?? activeWf.status}</strong> · {prog.message ?? ''}
+                Stage: <strong>{prog.stage ?? wf.status}</strong> · {prog.message ?? ''}
               </span>
             </div>
             <div className="action-row">
-              <span className={`wf-badge wf-${activeWf.status.toLowerCase()}`}>{activeWf.status}</span>
-              {activeWf.status === 'RUNNING' && (
-                <button className="btn-danger" onClick={handleCancel}>
-                  <Square size={13} /> Cancel
-                </button>
-              )}
-              <a className="btn-ghost" href={activeWf.temporal_ui_url} target="_blank" rel="noreferrer">
+              <span className={`wf-badge wf-${wf.status.toLowerCase()}`}>{wf.status}</span>
+              <span className="wf-timer mono" role="timer" title="Elapsed time">{elapsed(wf, now)}</span>
+              <a className="btn-ghost" href={wf.temporal_ui_url} target="_blank" rel="noreferrer">
                 Inspect in Temporal <ExternalLink size={13} />
               </a>
             </div>
           </div>
+
+          {prog.skipped_existing && (
+            <div className="reuse-banner">
+              Already downloaded: no new copy was made. Original download:{' '}
+              <button className="link-btn mono" onClick={() => setActiveId(prog.original_workflow_id ?? activeId)}>
+                {prog.original_workflow_id}
+              </button>
+              {prog.original_downloaded_at && ` on ${new Date(prog.original_downloaded_at).toLocaleString()}`}
+              <div className="mono muted">{prog.archive_path}</div>
+            </div>
+          )}
 
           <div className="progress-track">
             <div className="progress-fill" style={{ width: `${pct}%` }} />
@@ -217,13 +277,15 @@ export const DownloadPipelineTab: React.FC<Props> = ({
               <th>Workflow ID</th>
               <th>Status</th>
               <th>Stage</th>
+              <th>Copy</th>
               <th>Unpacked</th>
               <th>Started</th>
+              <th>Elapsed</th>
               <th></th>
             </tr>
           </thead>
           <tbody>
-            {workflows.map((wf) => (
+            {rows.map((wf) => (
               <tr
                 key={wf.workflow_id}
                 className={wf.workflow_id === activeId ? 'selected-row' : ''}
@@ -232,8 +294,14 @@ export const DownloadPipelineTab: React.FC<Props> = ({
                 <td className="mono">{wf.workflow_id}</td>
                 <td><span className={`wf-badge wf-${wf.status.toLowerCase()}`}>{wf.status}</span></td>
                 <td>{wf.progress?.stage ?? '—'}</td>
+                <td>
+                  {wf.progress?.skipped_existing
+                    ? <span title={`Original: ${wf.progress.original_workflow_id}`}>Reused original</span>
+                    : wf.progress?.sha256 ? 'New download' : '—'}
+                </td>
                 <td>{(wf.progress?.extracted_files ?? 0).toLocaleString()}</td>
                 <td>{wf.start_time ? new Date(wf.start_time).toLocaleString() : '—'}</td>
+                <td className="mono">{elapsed(wf, now)}</td>
                 <td>
                   <a
                     href={wf.temporal_ui_url}
@@ -246,9 +314,9 @@ export const DownloadPipelineTab: React.FC<Props> = ({
                 </td>
               </tr>
             ))}
-            {workflows.length === 0 && (
+            {rows.length === 0 && (
               <tr>
-                <td colSpan={6} className="muted" style={{ textAlign: 'center', padding: 18 }}>
+                <td colSpan={8} className="muted" style={{ textAlign: 'center', padding: 18 }}>
                   No workflows started yet. Click <strong>Start Temporal Workflow</strong> above.
                 </td>
               </tr>

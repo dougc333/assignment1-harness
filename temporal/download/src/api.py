@@ -86,6 +86,13 @@ def _status_name(status: WorkflowExecutionStatus | None) -> str:
     return status.name
 
 
+def _with_final_stage(progress: dict, status: str) -> dict:
+    """A stopped run's last progress write still says "downloading"; report how it ended."""
+    if status in ("RUNNING", "COMPLETED", "UNKNOWN"):
+        return progress
+    return {**progress, "stage": status.lower(), "message": f"Workflow {status.lower()}."}
+
+
 class StartDownloadBody(BaseModel):
     url: str = DEFAULT_ENRON_URL
     archive_name: str = DEFAULT_ARCHIVE_NAME
@@ -143,6 +150,15 @@ async def start_download(body: StartDownloadBody) -> dict[str, Any]:
             detail=f"Cannot connect to Temporal at {TEMPORAL_ADDRESS}: {exc}",
         )
 
+    # Runs share one archive directory and index, so only one may be active.
+    async for running in client.list_workflows(
+        'WorkflowType="EnronDownloadWorkflow" AND ExecutionStatus="Running"'
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=f"A crawl is already running ({running.id}). Cancel it or wait for it to finish.",
+        )
+
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     suffix = uuid.uuid4().hex[:6]
     mode_tag = "test" if body.test_mode else "full"
@@ -194,7 +210,7 @@ async def list_downloads(limit: int = 20) -> dict[str, Any]:
                 "start_time": wf.start_time.isoformat() if wf.start_time else None,
                 "close_time": wf.close_time.isoformat() if wf.close_time else None,
                 "temporal_ui_url": f"{TEMPORAL_UI_URL}/namespaces/default/workflows/{wf.id}",
-                "progress": prog,
+                "progress": _with_final_stage(prog, _status_name(wf.status)),
             }
         )
         if len(items) >= limit:
@@ -239,7 +255,7 @@ async def get_download_status(workflow_id: str) -> dict[str, Any]:
         "start_time": desc.start_time.isoformat() if desc.start_time else None,
         "close_time": desc.close_time.isoformat() if desc.close_time else None,
         "temporal_ui_url": f"{TEMPORAL_UI_URL}/namespaces/default/workflows/{workflow_id}",
-        "progress": merged,
+        "progress": _with_final_stage(merged, _status_name(desc.status)),
         "result": result_data,
     }
 

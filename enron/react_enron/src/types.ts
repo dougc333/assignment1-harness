@@ -43,6 +43,8 @@ export interface WorkflowProgress {
   manifest_path?: string;
   uncompressed_dir?: string;
   skipped_existing?: boolean;
+  original_workflow_id?: string;
+  original_downloaded_at?: string;
   updated_at?: string;
 }
 

@@ -27,26 +27,22 @@ class DownloadRequest:
 
 
 @dataclass
-class CheckExistingInput:
+class CheckIndexInput:
+    workflow_id: str
     destination_dir: str
-    archive_name: str
-    url: str
-    force_redownload: bool = False
-    expected_sha256: str | None = None
+    sha256: str
+    extract_emails: bool = True
 
 
 @dataclass
-class CheckExistingResult:
-    already_complete: bool
-    archive_path: str
+class CheckIndexResult:
+    up_to_date: bool
     manifest_path: str
-    bytes_size: int = 0
-    sha256: str = ""
+    uncompressed_dir: str
+    index_db_path: str
     tar_files: int = 0
     mailboxes: list[str] = field(default_factory=list)
     extracted_files: int = 0
-    uncompressed_dir: str = ""
-    index_db_path: str = ""
 
 
 @dataclass
@@ -58,6 +54,7 @@ class DownloadActivityInput:
     chunk_size_bytes: int = 1024 * 1024
     expected_sha256: str | None = None
     test_mode: bool = False
+    force_redownload: bool = False
 
 
 @dataclass
@@ -67,6 +64,10 @@ class DownloadActivityResult:
     resumed_from_bytes: int
     sha256: str
     elapsed_seconds: float
+    # True when this run made no new copy and points at an earlier download.
+    reused: bool = False
+    original_workflow_id: str = ""
+    original_downloaded_at: str = ""
 
 
 @dataclass
@@ -109,6 +110,8 @@ class DownloadResult:
     mailbox_count: int
     sample_mailboxes: list[str]
     elapsed_seconds: float
+    original_workflow_id: str = ""
+    original_downloaded_at: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)

@@ -38,6 +38,12 @@ npm install
 npm run dev
 ```
 
+## Recrawls, cancel, and concurrency
+- `enron/data/bronze/downloads.json` records each URL's original download. A recrawl of an unchanged document references that copy and adds no second one; identical content from another URL (or a forced re-download) is not stored twice. Changed content is saved beside the original, never over it.
+- Cancel stops the running download or unpack. A partial `.part` file is kept so the next crawl can resume.
+- Only one crawl can run at a time (they share the data directory and review index).
+- Restart the worker and API after pulling code changes.
+
 ## Run Deterministic Temporal Workflow Tests
 ```sh
 cd /Users/dc/assignment1-harness/temporal/download

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import email
 import email.policy
 import email.utils
+import gzip
 import hashlib
 import io
 import json
@@ -11,6 +13,7 @@ import os
 import random
 import sqlite3
 import tarfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,13 +22,20 @@ import httpx
 from temporalio import activity
 
 from src.models import (
-    CheckExistingInput,
-    CheckExistingResult,
+    CheckIndexInput,
+    CheckIndexResult,
     DownloadActivityInput,
     DownloadActivityResult,
     ExtractAndIndexInput,
     ExtractAndIndexResult,
 )
+
+
+SYNTHETIC_URL = "synthetic://enron-test-archive"
+
+
+class _Cancelled(Exception):
+    """Raised inside the extraction thread once the activity has been cancelled."""
 
 
 def _utc_now_iso() -> str:
@@ -67,85 +77,79 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-@activity.defn
-async def check_existing_archive(inp: CheckExistingInput) -> CheckExistingResult:
-    bronze_dir = Path(inp.destination_dir) / "bronze"
-    archive_path = bronze_dir / inp.archive_name
-    manifest_path = bronze_dir / "bronze_manifest.json"
-    uncompressed_dir = Path(inp.destination_dir) / "uncompressed"
-    index_db_path = Path(inp.destination_dir) / "index" / "enron_review.db"
+# ---------------------------------------------------------------------------
+# Download registry: one stored copy per distinct document.
+# bronze/downloads.json maps each crawled URL to the original download of it.
+# ---------------------------------------------------------------------------
 
-    if inp.force_redownload or not archive_path.exists() or not manifest_path.exists():
-        return CheckExistingResult(
-            already_complete=False,
-            archive_path=str(archive_path),
-            manifest_path=str(manifest_path),
-            uncompressed_dir=str(uncompressed_dir),
-            index_db_path=str(index_db_path),
-        )
 
+def _registry_path(destination_dir: str | Path) -> Path:
+    return Path(destination_dir) / "bronze" / "downloads.json"
+
+
+def load_registry(destination_dir: str | Path) -> list[dict]:
+    path = _registry_path(destination_dir)
+    if not path.exists():
+        return []
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))["documents"]
     except Exception:
-        return CheckExistingResult(
-            already_complete=False,
-            archive_path=str(archive_path),
-            manifest_path=str(manifest_path),
-            uncompressed_dir=str(uncompressed_dir),
-            index_db_path=str(index_db_path),
-        )
+        return []
 
-    actual_size = archive_path.stat().st_size
-    if actual_size <= 0 or manifest.get("bytes_size") != actual_size:
-        return CheckExistingResult(
-            already_complete=False,
-            archive_path=str(archive_path),
-            manifest_path=str(manifest_path),
-        )
 
-    if manifest.get("source_url") != inp.url:
-        return CheckExistingResult(
-            already_complete=False,
-            archive_path=str(archive_path),
-            manifest_path=str(manifest_path),
-        )
+def _register(destination_dir: str | Path, entry: dict) -> None:
+    documents = [
+        d for d in load_registry(destination_dir)
+        if (d["url"], d["sha256"]) != (entry["url"], entry["sha256"])
+    ]
+    documents.append(entry)  # newest last
+    _atomic_write_json(_registry_path(destination_dir), {"documents": documents})
 
-    actual_sha = await asyncio.to_thread(_sha256_file, archive_path)
-    manifest_sha = manifest.get("sha256", "")
-    if not manifest_sha or actual_sha != manifest_sha:
-        return CheckExistingResult(
-            already_complete=False,
-            archive_path=str(archive_path),
-            manifest_path=str(manifest_path),
-        )
-    if inp.expected_sha256 and actual_sha.lower() != inp.expected_sha256.lower():
-        return CheckExistingResult(
-            already_complete=False,
-            archive_path=str(archive_path),
-            manifest_path=str(manifest_path),
-        )
 
-    # Also ensure uncompressed index exists if previously extracted
-    extracted = int(manifest.get("extracted_files", 0))
-    if extracted > 0 and not index_db_path.exists():
-        return CheckExistingResult(
-            already_complete=False,
-            archive_path=str(archive_path),
-            manifest_path=str(manifest_path),
-        )
+def _is_intact(entry: dict) -> bool:
+    path = Path(entry["path"])
+    return (
+        path.is_file()
+        and path.stat().st_size == entry["bytes_size"]
+        and _sha256_file(path) == entry["sha256"]
+    )
 
-    return CheckExistingResult(
-        already_complete=True,
-        archive_path=str(archive_path),
+
+@activity.defn
+async def check_review_index(inp: CheckIndexInput) -> CheckIndexResult:
+    """Is the review index / manifest on disk already built from this exact archive?"""
+    root = Path(inp.destination_dir)
+    manifest_path = root / "bronze" / "bronze_manifest.json"
+    uncompressed_dir = root / "uncompressed"
+    index_db_path = root / "index" / "enron_review.db"
+    result = CheckIndexResult(
+        up_to_date=False,
         manifest_path=str(manifest_path),
-        bytes_size=actual_size,
-        sha256=actual_sha,
-        tar_files=int(manifest.get("tar_files", 0)),
-        mailboxes=list(manifest.get("mailboxes", [])),
-        extracted_files=extracted,
         uncompressed_dir=str(uncompressed_dir),
         index_db_path=str(index_db_path),
     )
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:
+        return result
+    if manifest.get("sha256") != inp.sha256:
+        return result
+    extracted = int(manifest.get("extracted_files", 0))
+    if inp.extract_emails and (extracted == 0 or not index_db_path.exists()):
+        return result
+    result.up_to_date = True
+    result.tar_files = int(manifest.get("tar_files", 0))
+    result.mailboxes = list(manifest.get("mailboxes", []))
+    result.extracted_files = extracted
+    _write_progress(
+        inp.destination_dir,
+        inp.workflow_id,
+        stage="completed",
+        tar_files=result.tar_files,
+        extracted_files=extracted,
+        mailbox_count=len(result.mailboxes),
+    )
+    return result
 
 
 async def _generate_synthetic_enron_tar(
@@ -185,7 +189,9 @@ async def _generate_synthetic_enron_tar(
 
     buf = io.BytesIO()
     total_emails = 0
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz, tarfile.open(
+        fileobj=gz, mode="w"
+    ) as tf:
         seq = 0
         for year, month, count in months:
             for _ in range(count):
@@ -258,44 +264,159 @@ async def _generate_synthetic_enron_tar(
     return total_bytes, hasher.hexdigest()
 
 
+def _finish_reuse(inp: DownloadActivityInput, entry: dict, started: float, reason: str) -> DownloadActivityResult:
+    """Record that this run references an earlier download instead of copying it."""
+    _write_progress(
+        inp.destination_dir,
+        inp.workflow_id,
+        stage="downloaded",
+        bytes_downloaded=0,
+        total_bytes=entry["bytes_size"],
+        percent=100.0,
+        speed_mbps=0.0,
+        sha256=entry["sha256"],
+        archive_path=entry["path"],
+        skipped_existing=True,
+        original_workflow_id=entry["workflow_id"],
+        original_downloaded_at=entry["downloaded_at"],
+        message=f"{reason} Referencing the original download; no new copy made.",
+    )
+    return DownloadActivityResult(
+        archive_path=entry["path"],
+        bytes_downloaded=entry["bytes_size"],
+        resumed_from_bytes=0,
+        sha256=entry["sha256"],
+        elapsed_seconds=round(time.monotonic() - started, 2),
+        reused=True,
+        original_workflow_id=entry["workflow_id"],
+        original_downloaded_at=entry["downloaded_at"],
+    )
+
+
+def _store(
+    inp: DownloadActivityInput,
+    url: str,
+    part_path: Path,
+    sha256: str,
+    validators: dict,
+    started: float,
+    resumed_from: int,
+) -> DownloadActivityResult:
+    """Keep a finished .part file, unless identical content is already stored."""
+    if inp.expected_sha256 and sha256.lower() != inp.expected_sha256.lower():
+        part_path.unlink(missing_ok=True)
+        raise ValueError(f"SHA-256 mismatch: expected {inp.expected_sha256}, got {sha256}")
+
+    for entry in reversed(load_registry(inp.destination_dir)):
+        if entry["sha256"] == sha256 and _is_intact(entry):
+            part_path.unlink()
+            _register(inp.destination_dir, {**entry, "url": url, **validators})
+            return _finish_reuse(inp, entry, started, "Content is identical to an earlier download.")
+
+    bronze_dir = Path(inp.destination_dir) / "bronze"
+    archive_path = bronze_dir / inp.archive_name
+    if archive_path.exists() and _sha256_file(archive_path) != sha256:
+        # A different version: keep the original so earlier references stay valid.
+        archive_path = bronze_dir / f"{sha256[:12]}-{inp.archive_name}"
+    size = part_path.stat().st_size
+    os.replace(part_path, archive_path)
+    _register(
+        inp.destination_dir,
+        {
+            "url": url,
+            "sha256": sha256,
+            "bytes_size": size,
+            "path": str(archive_path),
+            "workflow_id": inp.workflow_id,
+            "downloaded_at": _utc_now_iso(),
+            **validators,
+        },
+    )
+    _write_progress(
+        inp.destination_dir,
+        inp.workflow_id,
+        stage="downloaded",
+        bytes_downloaded=size,
+        total_bytes=size,
+        percent=100.0,
+        sha256=sha256,
+        archive_path=str(archive_path),
+        message=f"Download complete ({size / (1024 * 1024):.1f} MB).",
+    )
+    return DownloadActivityResult(
+        archive_path=str(archive_path),
+        bytes_downloaded=size,
+        resumed_from_bytes=resumed_from,
+        sha256=sha256,
+        elapsed_seconds=round(time.monotonic() - started, 2),
+    )
+
+
+@contextlib.asynccontextmanager
+async def _heartbeating():
+    """Heartbeat every second so a cancel request reaches the activity quickly."""
+
+    async def beat() -> None:
+        while True:
+            activity.heartbeat()
+            await asyncio.sleep(1)
+
+    task = asyncio.create_task(beat())
+    try:
+        yield
+    finally:
+        task.cancel()
+
+
 @activity.defn
 async def download_enron_archive(inp: DownloadActivityInput) -> DownloadActivityResult:
+    async with _heartbeating():
+        return await _download(inp)
+
+
+async def _download(inp: DownloadActivityInput) -> DownloadActivityResult:
     started = time.monotonic()
     bronze_dir = Path(inp.destination_dir) / "bronze"
     bronze_dir.mkdir(parents=True, exist_ok=True)
 
-    archive_path = bronze_dir / inp.archive_name
-    part_path = bronze_dir / f"{inp.archive_name}.part"
+    # Test mode never touches the network, so it must not be filed under the real URL.
+    url = SYNTHETIC_URL if inp.test_mode else inp.url
+    part_path = bronze_dir / f"{inp.archive_name}.{hashlib.sha256(url.encode()).hexdigest()[:12]}.part"
+    part_meta = part_path.with_suffix(".part.json")
+
+    known = next(
+        (d for d in reversed(load_registry(inp.destination_dir)) if d["url"] == url), None
+    )
+    if known and not await asyncio.to_thread(_is_intact, known):
+        known = None
+
+    conditional: dict[str, str] = {}
+    if known and not inp.force_redownload:
+        if known.get("etag"):
+            conditional["If-None-Match"] = known["etag"]
+        if known.get("last_modified"):
+            conditional["If-Modified-Since"] = known["last_modified"]
+        if not conditional:
+            # Nothing to revalidate with: the verified copy on disk is the document.
+            return _finish_reuse(inp, known, started, "This URL was already downloaded.")
 
     if inp.test_mode:
         total_bytes, sha256 = await _generate_synthetic_enron_tar(
             part_path, inp.destination_dir, inp.workflow_id
         )
-        os.replace(part_path, archive_path)
-        elapsed = round(time.monotonic() - started, 2)
-        _write_progress(
-            inp.destination_dir,
-            inp.workflow_id,
-            stage="downloaded",
-            bytes_downloaded=total_bytes,
-            total_bytes=total_bytes,
-            percent=100.0,
-            sha256=sha256,
-            archive_path=str(archive_path),
-            message="Synthetic Enron archive ready; unpacking uncompressed emails...",
-        )
-        return DownloadActivityResult(
-            archive_path=str(archive_path),
-            bytes_downloaded=total_bytes,
-            resumed_from_bytes=0,
-            sha256=sha256,
-            elapsed_seconds=elapsed,
-        )
+        return await asyncio.to_thread(_store, inp, url, part_path, sha256, {}, started, 0)
 
+    headers: dict[str, str] = {"User-Agent": "enron-temporal-downloader/0.1", **conditional}
     resumed_from = part_path.stat().st_size if part_path.exists() else 0
-    headers: dict[str, str] = {"User-Agent": "enron-temporal-downloader/0.1"}
-    if resumed_from > 0:
+    if resumed_from > 0 and not conditional:
         headers["Range"] = f"bytes={resumed_from}-"
+        with contextlib.suppress(Exception):
+            validator = json.loads(part_meta.read_text(encoding="utf-8"))
+            # If-Range: the server resends the whole file if it changed meanwhile.
+            if if_range := validator.get("etag") or validator.get("last_modified"):
+                headers["If-Range"] = if_range
+    else:
+        resumed_from = 0
 
     _write_progress(
         inp.destination_dir,
@@ -315,21 +436,26 @@ async def download_enron_archive(inp: DownloadActivityInput) -> DownloadActivity
 
     timeout = httpx.Timeout(connect=30.0, read=120.0, write=60.0, pool=30.0)
     async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
-        async with client.stream("GET", inp.url, headers=headers) as resp:
+        async with client.stream("GET", url, headers=headers) as resp:
+            if known and conditional and (
+                resp.status_code == 304
+                or (resp.status_code == 200 and known.get("etag")
+                    and resp.headers.get("ETag") == known["etag"])
+            ):
+                return _finish_reuse(inp, known, started, "The server reports the document is unchanged.")
+
+            validators = {
+                "etag": resp.headers.get("ETag", ""),
+                "last_modified": resp.headers.get("Last-Modified", ""),
+            }
             if resp.status_code == 416 and resumed_from > 0:
                 sha256 = await asyncio.to_thread(_sha256_file, part_path)
-                os.replace(part_path, archive_path)
-                elapsed = round(time.monotonic() - started, 2)
-                return DownloadActivityResult(
-                    archive_path=str(archive_path),
-                    bytes_downloaded=resumed_from,
-                    resumed_from_bytes=resumed_from,
-                    sha256=sha256,
-                    elapsed_seconds=elapsed,
+                return await asyncio.to_thread(
+                    _store, inp, url, part_path, sha256, validators, started, resumed_from
                 )
 
             if resp.status_code == 404:
-                raise ValueError(f"Archive URL returned 404 Not Found: {inp.url}")
+                raise ValueError(f"Archive URL returned 404 Not Found: {url}")
             resp.raise_for_status()
 
             is_partial = resp.status_code == 206 and resumed_from > 0
@@ -359,6 +485,7 @@ async def download_enron_archive(inp: DownloadActivityInput) -> DownloadActivity
             last_report_time = time.monotonic()
             file_mode = "ab" if is_partial else "wb"
 
+            _atomic_write_json(part_meta, validators)
             with part_path.open(file_mode) as out_f:
                 async for chunk in resp.aiter_bytes(chunk_size=inp.chunk_size_bytes):
                     if not chunk:
@@ -402,29 +529,9 @@ async def download_enron_archive(inp: DownloadActivityInput) -> DownloadActivity
                         last_report_bytes = downloaded
                         last_report_time = now
 
-    sha256 = hasher.hexdigest()
-    if inp.expected_sha256 and sha256.lower() != inp.expected_sha256.lower():
-        raise ValueError(f"SHA-256 mismatch: expected {inp.expected_sha256}, got {sha256}")
-
-    os.replace(part_path, archive_path)
-    elapsed = round(time.monotonic() - started, 2)
-    _write_progress(
-        inp.destination_dir,
-        inp.workflow_id,
-        stage="downloaded",
-        bytes_downloaded=downloaded,
-        total_bytes=downloaded,
-        percent=100.0,
-        sha256=sha256,
-        archive_path=str(archive_path),
-        message=f"Download complete ({downloaded / (1024 * 1024):.1f} MB). Unpacking & indexing...",
-    )
-    return DownloadActivityResult(
-        archive_path=str(archive_path),
-        bytes_downloaded=downloaded,
-        resumed_from_bytes=resumed_from,
-        sha256=sha256,
-        elapsed_seconds=elapsed,
+    part_meta.unlink(missing_ok=True)
+    return await asyncio.to_thread(
+        _store, inp, url, part_path, hasher.hexdigest(), validators, started, resumed_from
     )
 
 
@@ -535,6 +642,7 @@ def _extract_and_index_sync(
     extract_emails: bool,
     extract_limit: int,
     progress_cb,
+    stop: threading.Event,
 ) -> tuple[int, int, list[str]]:
     file_count = 0
     extracted_count = 0
@@ -553,6 +661,11 @@ def _extract_and_index_sync(
 
     with tarfile.open(archive_path, mode="r|gz") as tf:
         for member in tf:
+            if stop.is_set():
+                if conn is not None:
+                    conn.close()
+                    tmp_db.unlink(missing_ok=True)
+                raise _Cancelled
             if not member.isfile():
                 continue
             file_count += 1
@@ -669,6 +782,7 @@ async def extract_and_index_emails(inp: ExtractAndIndexInput) -> ExtractAndIndex
         )
 
         loop = asyncio.get_running_loop()
+        stop = threading.Event()
 
         def _on_progress(count: int, ext_count: int, mb_count: int) -> None:
             prog = _write_progress(
@@ -686,15 +800,27 @@ async def extract_and_index_emails(inp: ExtractAndIndexInput) -> ExtractAndIndex
             )
             loop.call_soon_threadsafe(activity.heartbeat, prog)
 
-        tar_files, extracted_files, mailboxes = await asyncio.to_thread(
-            _extract_and_index_sync,
-            archive_path,
-            uncompressed_dir,
-            index_db_path,
-            inp.extract_emails,
-            inp.extract_limit,
-            _on_progress,
+        job = asyncio.ensure_future(
+            asyncio.to_thread(
+                _extract_and_index_sync,
+                archive_path,
+                uncompressed_dir,
+                index_db_path,
+                inp.extract_emails,
+                inp.extract_limit,
+                _on_progress,
+                stop,
+            )
         )
+        try:
+            async with _heartbeating():
+                tar_files, extracted_files, mailboxes = await asyncio.shield(job)
+        except asyncio.CancelledError:
+            # A thread can't be killed: ask it to stop and wait until it has.
+            stop.set()
+            with contextlib.suppress(_Cancelled):
+                await job
+            raise
 
     manifest = {
         "source_url": inp.url,
