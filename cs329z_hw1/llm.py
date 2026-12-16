@@ -69,6 +69,7 @@ DEFAULT_REASONING_EFFORT = "low"
 # https://openrouter.ai/models on 2026-10-05 (the same as OpenAI's list
 # prices).
 PRICES = {
+    "Qwen3-32B": (0.0, 0.0, 0.0),
     "gpt-4.1": (2.00, 0.50, 8.00),
     "gpt-4.1-mini": (0.40, 0.10, 1.60),
     "gpt-4.1-nano": (0.10, 0.025, 0.40),
@@ -361,7 +362,7 @@ class LM:
                     "OPENROUTER_API_KEY is not set. Copy .env.example to .env and add your key."
                 )
             self._client = OpenAI(
-                base_url=OPENROUTER_URL,
+                base_url=os.environ.get("OPENROUTER_BASE_URL", OPENROUTER_URL),
                 api_key=key,
                 max_retries=6,
                 timeout=120,
