@@ -1,4 +1,4 @@
-import type { CorpusInfo, HopRecord, MultiHopQaResponse } from './types'
+import type { CorpusInfo, HistoryItem, HopRecord, MultiHopQaResponse } from './types'
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init)
@@ -24,6 +24,7 @@ export function runBm25Search(params: {
   k: number
   seen_ids?: string[]
   gold_ids?: string[]
+  pick_rank?: number | null
 }): Promise<Omit<HopRecord, 'hop' | 'seen_total'>> {
   return requestJson('/api/search', {
     method: 'POST',
@@ -37,10 +38,24 @@ export function runMultiHopQa(params: {
   k: number
   model?: string | null
   question_id?: string | null
+  force?: boolean
+  hop1_pick?: number | null
 }): Promise<MultiHopQaResponse> {
   return requestJson('/api/run-qa', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
   })
+}
+
+export function fetchHistory(): Promise<{ items: HistoryItem[]; db_path: string }> {
+  return requestJson('/api/history')
+}
+
+export function fetchHistoryItem(id: number): Promise<MultiHopQaResponse> {
+  return requestJson(`/api/history/${id}`)
+}
+
+export function deleteHistoryItem(id: number): Promise<{ deleted: boolean }> {
+  return requestJson(`/api/history/${id}`, { method: 'DELETE' })
 }

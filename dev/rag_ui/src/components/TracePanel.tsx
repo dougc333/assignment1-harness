@@ -44,6 +44,16 @@ export function TracePanel({
           </div>
         </div>
         <div className="trace-head-badges">
+          {qaResult?.hop1_pick && (
+            <span className="pill pill-sm pill-warn" title="Hop 1 restricted to this single BM25 rank">
+              Hop1: #{qaResult.hop1_pick} only
+            </span>
+          )}
+          {qaResult?.cached_from_db && (
+            <span className="pill pill-sm pill-accent" title="Loaded from runs/rag_history.db (0 LLM calls)">
+              SAVED DB
+            </span>
+          )}
           {qaResult?.eval && (
             <span className={`pill pill-sm ${qaResult.eval.stage === 'ok' ? 'pill-pass' : 'pill-fail'}`}>
               {qaResult.eval.stage.toUpperCase()}
