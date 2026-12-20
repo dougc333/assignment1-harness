@@ -8,3 +8,5 @@ data/raw/
 runs/
 *.pyc
 .DS_Store
+node_modules/
+dist/
