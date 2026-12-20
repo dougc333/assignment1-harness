@@ -122,6 +122,20 @@ body,
   text-align: center;
 }
 
+.hop-pick-select {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 3px 6px;
+  font-size: 12px;
+}
+
+.hop-pick-select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
 .btn {
   border: 1px solid var(--border);
   border-radius: 6px;

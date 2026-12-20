@@ -51,6 +51,7 @@ export interface HopRecord {
   hop: number
   query: string
   k: number
+  pick_rank?: number | null
   ms: number
   terms: SearchTermInfo[]
   hits: EmailHit[]
@@ -80,6 +81,7 @@ export interface QaEvalInfo {
 export interface MultiHopQaResponse {
   question: string
   k: number
+  hop1_pick?: number | null
   hop_budget: number
   hops: HopRecord[]
   answer: string | null
@@ -94,4 +96,22 @@ export interface MultiHopQaResponse {
   }
   error: string | null
   eval: QaEvalInfo | null
+  history_id?: number
+  cached_from_db?: boolean
+  saved_at?: number
+}
+
+export interface HistoryItem {
+  id: number
+  question_id: string | null
+  question: string
+  k: number
+  provider: string
+  model: string
+  stage: string | null
+  hops_count: number
+  answer: string | null
+  cost_usd: number
+  seconds: number
+  created_at: number
 }

@@ -16,11 +16,14 @@ Standard library only (no extra Python dependencies).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import mimetypes
 import os
 import re
+import sqlite3
 import sys
+import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,6 +46,137 @@ from cs329z_hw1.tokenizer import tokenize  # noqa: E402
 from tests.helpers import contains_any, load_fixture  # noqa: E402
 
 UI_DIST_DIR = Path(__file__).resolve().parent / "rag_ui" / "dist"
+HISTORY_DB_PATH = REPO_ROOT / "runs" / "rag_history.db"
+
+
+class HistoryDB:
+    """SQLite persistence for multi-hop RAG query results (survives refresh & server restarts)."""
+
+    def __init__(self, db_path: Path = HISTORY_DB_PATH) -> None:
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS qa_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cache_key TEXT UNIQUE NOT NULL,
+                    question_id TEXT,
+                    question TEXT NOT NULL,
+                    k INTEGER NOT NULL,
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    stage TEXT,
+                    hops_count INTEGER NOT NULL,
+                    answer TEXT,
+                    cost_usd REAL NOT NULL DEFAULT 0.0,
+                    seconds REAL NOT NULL DEFAULT 0.0,
+                    created_at REAL NOT NULL,
+                    result_json TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.commit()
+
+    @staticmethod
+    def make_key(question: str, k: int, provider: str, model: str, hop1_pick: int | None = None) -> str:
+        norm = re.sub(r"\s+", " ", question.strip().lower())
+        blob = json.dumps([norm, int(k), provider, model, hop1_pick], ensure_ascii=False)
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+    def get_by_key(self, cache_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, created_at, result_json FROM qa_runs WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+        if not row:
+            return None
+        data = json.loads(row["result_json"])
+        data["history_id"] = row["id"]
+        data["cached_from_db"] = True
+        data["saved_at"] = row["created_at"]
+        return data
+
+    def get_by_id(self, run_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, created_at, result_json FROM qa_runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+        if not row:
+            return None
+        data = json.loads(row["result_json"])
+        data["history_id"] = row["id"]
+        data["cached_from_db"] = True
+        data["saved_at"] = row["created_at"]
+        return data
+
+    def save(self, cache_key: str, result: dict[str, Any], question_id: str | None) -> int:
+        now = time.time()
+        stage = (result.get("eval") or {}).get("stage")
+        cost = float((result.get("usage") or {}).get("cost_usd") or 0.0)
+        payload = json.dumps(result, ensure_ascii=False, default=str)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO qa_runs
+                    (cache_key, question_id, question, k, provider, model, stage, hops_count, answer, cost_usd, seconds, created_at, result_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    question_id=excluded.question_id,
+                    stage=excluded.stage,
+                    hops_count=excluded.hops_count,
+                    answer=excluded.answer,
+                    cost_usd=excluded.cost_usd,
+                    seconds=excluded.seconds,
+                    created_at=excluded.created_at,
+                    result_json=excluded.result_json
+                """,
+                (
+                    cache_key,
+                    question_id,
+                    result["question"],
+                    int(result["k"]),
+                    str(result.get("provider") or ""),
+                    str(result.get("model") or ""),
+                    stage,
+                    len(result.get("hops") or []),
+                    result.get("answer"),
+                    cost,
+                    float(result.get("seconds") or 0.0),
+                    now,
+                    payload,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT id FROM qa_runs WHERE cache_key = ?", (cache_key,)
+            ).fetchone()
+            return int(row["id"])
+
+    def list_runs(self, limit: int = 200) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, question_id, question, k, provider, model, stage,
+                       hops_count, answer, cost_usd, seconds, created_at
+                FROM qa_runs
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete(self, run_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM qa_runs WHERE id = ?", (run_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
 
 
 class DirectOpenAILM:
@@ -167,6 +301,7 @@ class RagState:
         except Exception:
             self.questions = []
         self.questions_by_id = {q["id"]: q for q in self.questions}
+        self.db = HistoryDB()
 
     def bm25_hop(
         self,
@@ -174,18 +309,22 @@ class RagState:
         k: int = DEFAULT_K,
         seen_ids: set[str] | None = None,
         gold_ids: set[str] | None = None,
+        pick_rank: int | None = None,
     ) -> dict[str, Any]:
         k = max(1, min(int(k or DEFAULT_K), 50))
+        fetch_k = max(k, int(pick_rank)) if pick_rank else k
         seen_ids = seen_ids or set()
         gold_ids = gold_ids or set()
         t0 = time.time()
         terms = analyze_terms(self.index, query)
-        raw_hits = adapters.run_bm25_search(self.index, query, k)
+        raw_hits = adapters.run_bm25_search(self.index, query, fetch_k)
         ms = round((time.time() - t0) * 1000, 2)
 
         hits = []
         new_count = 0
         for rank, (doc_idx, score) in enumerate(raw_hits, start=1):
+            if pick_rank is not None and rank != pick_rank:
+                continue
             email = self.archive[doc_idx]
             eid = email["id"]
             is_new = eid not in seen_ids
@@ -211,6 +350,7 @@ class RagState:
         return {
             "query": query,
             "k": k,
+            "pick_rank": pick_rank,
             "ms": ms,
             "terms": terms,
             "hits": hits,
@@ -224,10 +364,22 @@ class RagState:
         k: int = DEFAULT_K,
         model: str | None = None,
         question_id: str | None = None,
+        force: bool = False,
+        hop1_pick: int | None = None,
     ) -> dict[str, Any]:
         k = max(1, min(int(k or DEFAULT_K), 30))
+        hop1_pick = int(hop1_pick) if hop1_pick else None
         fixture = self.questions_by_id.get(question_id) if question_id else None
         gold_ids = set(fixture["support"]) if fixture else set()
+
+        lm, provider = resolve_lm(model)
+        active_model = getattr(lm, "model", model or "default")
+        cache_key = self.db.make_key(question, k, provider, active_model, hop1_pick=hop1_pick)
+
+        if not force:
+            cached = self.db.get_by_key(cache_key)
+            if cached is not None and not cached.get("error"):
+                return cached
 
         hops: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
@@ -235,15 +387,20 @@ class RagState:
 
         def tracked_search(query: str, req_k: int = DEFAULT_K) -> list[dict[str, Any]]:
             effective_k = k if k else req_k
-            hop_data = self.bm25_hop(query, effective_k, seen_ids=seen_ids, gold_ids=gold_ids)
+            is_hop1 = len(hops) == 0
+            hop_data = self.bm25_hop(
+                query,
+                effective_k,
+                seen_ids=seen_ids,
+                gold_ids=gold_ids,
+                pick_rank=hop1_pick if is_hop1 else None,
+            )
             for h in hop_data["hits"]:
                 seen_ids.add(h["id"])
             hop_data["hop"] = len(hops) + 1
             hop_data["seen_total"] = len(seen_ids)
             hops.append(hop_data)
             return [self.by_id[h["id"]] for h in hop_data["hits"]]
-
-        lm, provider = resolve_lm(model)
 
         def tracked_lm(messages):
             sys_prompt = next((m.get("content", "") for m in messages if m.get("role") == "system"), "")
@@ -307,9 +464,10 @@ class RagState:
                 "stage": stage,
             }
 
-        return {
+        out = {
             "question": question,
             "k": k,
+            "hop1_pick": hop1_pick,
             "hop_budget": HOP_BUDGET,
             "hops": hops,
             "answer": answer,
@@ -317,11 +475,16 @@ class RagState:
             "support_emails": [self.by_id[eid] for eid in support if eid in self.by_id],
             "seconds": seconds,
             "provider": provider,
-            "model": getattr(lm, "model", model or "default"),
+            "model": active_model,
             "usage": lm.usage(),
             "error": error,
             "eval": eval_info,
+            "cached_from_db": False,
         }
+        if not error:
+            out["history_id"] = self.db.save(cache_key, out, question_id)
+            out["saved_at"] = time.time()
+        return out
 
 
 def make_handler(state: RagState):
@@ -333,7 +496,7 @@ def make_handler(state: RagState):
 
         def _cors(self) -> None:
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
 
         def _send_json(self, payload: Any, status: int = 200) -> None:
@@ -400,6 +563,19 @@ def make_handler(state: RagState):
                 )
                 return
 
+            if path == "/api/history":
+                self._send_json({"items": state.db.list_runs(), "db_path": str(state.db.db_path)})
+                return
+
+            m_hist = re.match(r"^/api/history/(\d+)$", path)
+            if m_hist:
+                item = state.db.get_by_id(int(m_hist.group(1)))
+                if not item:
+                    self._send_json({"error": "Saved run not found"}, status=404)
+                    return
+                self._send_json(item)
+                return
+
             m_email = re.match(r"^/api/email/([^/]+)$", path)
             if m_email:
                 eid = m_email.group(1)
@@ -425,7 +601,9 @@ def make_handler(state: RagState):
                     k = int(body.get("k") or DEFAULT_K)
                     seen_ids = set(body.get("seen_ids") or [])
                     gold_ids = set(body.get("gold_ids") or [])
-                    res = state.bm25_hop(query, k=k, seen_ids=seen_ids, gold_ids=gold_ids)
+                    pick_rank = body.get("pick_rank")
+                    pick_rank = int(pick_rank) if pick_rank else None
+                    res = state.bm25_hop(query, k=k, seen_ids=seen_ids, gold_ids=gold_ids, pick_rank=pick_rank)
                     self._send_json(res)
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, status=400)
@@ -441,12 +619,31 @@ def make_handler(state: RagState):
                     k = int(body.get("k") or DEFAULT_K)
                     model = body.get("model") or None
                     question_id = body.get("question_id") or None
-                    res = state.run_multihop_qa(question, k=k, model=model, question_id=question_id)
+                    force = bool(body.get("force", False))
+                    hop1_pick = body.get("hop1_pick")
+                    hop1_pick = int(hop1_pick) if hop1_pick else None
+                    res = state.run_multihop_qa(
+                        question,
+                        k=k,
+                        model=model,
+                        question_id=question_id,
+                        force=force,
+                        hop1_pick=hop1_pick,
+                    )
                     self._send_json(res)
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, status=500)
                 return
 
+            self._send_json({"error": "Not found"}, status=404)
+
+        def do_DELETE(self) -> None:
+            path = unquote(urlparse(self.path).path)
+            m_hist = re.match(r"^/api/history/(\d+)$", path)
+            if m_hist:
+                deleted = state.db.delete(int(m_hist.group(1)))
+                self._send_json({"deleted": deleted})
+                return
             self._send_json({"error": "Not found"}, status=404)
 
         def _serve_static(self, path: str) -> None:
