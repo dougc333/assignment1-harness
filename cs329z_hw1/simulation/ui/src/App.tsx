@@ -49,6 +49,7 @@ export default function App() {
   const [selectedPersonaId, setSelectedPersonaId] = useState<string | null>(null)
   const [checkedPersonaIds, setCheckedPersonaIds] = useState<Set<string>>(new Set())
   const [isLaunching, setIsLaunching] = useState(false)
+  const [isStopping, setIsStopping] = useState(false)
   const [isRescoring, setIsRescoring] = useState(false)
   const [errorBanner, setErrorBanner] = useState<string | null>(null)
 
@@ -271,11 +272,42 @@ export default function App() {
   }
 
   const handleStopRun = async () => {
-    if (!activeRun) return
+    if (!activeRun || isStopping) return
+    setIsStopping(true)
+    setErrorBanner(null)
     try {
-      await stopRun(activeRun.run_id)
+      const res = await stopRun(activeRun.run_id)
+      if (unsubRef.current) {
+        unsubRef.current()
+        unsubRef.current = null
+      }
+      setActiveRun((prev) => {
+        if (!prev || prev.run_id !== activeRun.run_id) return prev
+        const nextPhases = { ...prev.phases }
+        for (const [pid, ph] of Object.entries(nextPhases)) {
+          if (ph === 'queued' || ph === 'conversing' || ph === 'checking' || ph === 'judging') {
+            nextPhases[pid] = 'stopped'
+          }
+        }
+        return {
+          ...prev,
+          ...(res.summary || {}),
+          status: 'stopped',
+          live: false,
+          phases: nextPhases,
+        }
+      })
+      if (res.summary) {
+        setRuns((prev) => prev.map((r) => (r.run_id === res.summary!.run_id ? res.summary! : r)))
+      }
     } catch (err) {
+      // If server restarted or run already finished, sync UI state from server
+      await loadRunDetail(activeRun.run_id)
+      const rRes = await fetchRuns().catch(() => null)
+      if (rRes) setRuns(rRes.runs)
       setErrorBanner(err instanceof Error ? err.message : String(err))
+    } finally {
+      setIsStopping(false)
     }
   }
 
@@ -319,6 +351,7 @@ export default function App() {
         checkedPersonaIds={checkedPersonaIds}
         totalPersonas={personas.length}
         isLaunching={isLaunching}
+        isStopping={isStopping}
         isRescoring={isRescoring}
         onSelectRun={handleSelectRun}
         onStartRun={handleStartRun}
