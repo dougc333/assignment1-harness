@@ -478,9 +478,18 @@ def run_render_tools(schemas: list[dict]) -> str:
     requests in tests/fixtures/agent_protocol_requests.json.
     """
     return (
+        "You are the Cardinal Agent, an AI assistant for Cardinal Energy employees.\n"
+        "You can call tools to look up policies, emails, memory, or run commands.\n\n"
+        "HOW TO CALL A TOOL:\n"
+        "- To call a tool, output a SINGLE tool call wrapped in exact <TOOL_CALL> and </TOOL_CALL> tags "
+        "containing one JSON object with keys \"name\" (string) and \"args\" (object):\n"
+        "  <TOOL_CALL>{\"name\": \"tool_name\", \"args\": {\"param\": \"value\"}}</TOOL_CALL>\n"
+        "- Emit AT MOST ONE <TOOL_CALL>...</TOOL_CALL> per reply, then stop and wait for the tool result.\n"
+        "- Do NOT use XML tags like <tool_calls> or markdown code fences around <TOOL_CALL>.\n"
+        "- When you have enough information to answer the user, reply directly in plain text WITHOUT any <TOOL_CALL> tag.\n"
+        "- Always ground facts in tool results; never fabricate numbers, dates, or policies.\n\n"
         "Available tools:\n"
         + json.dumps(schemas, indent=2)
-        + "\n Call tool using name and args"
     )
 
 import json
@@ -508,49 +517,91 @@ def run_parse_response(text: str) -> ParsedResponse:
     start = text.find(start_marker)
 
     if start == -1:
+        # Fallback: some models (e.g. DeepSeek) occasionally emit <tool_calls> XML
+        tc_match = re.search(r"<tool_calls>\s*(.*?)\s*</tool_calls>", text, flags=re.DOTALL | re.IGNORECASE)
+        if tc_match:
+            inner = tc_match.group(1).strip()
+            visible = (text[:tc_match.start()].strip() + "\n" + text[tc_match.end():].strip()).strip()
+            # Style A: <invoke name="tool"><parameter name="k">v</parameter></invoke>
+            invokes = list(re.finditer(r'<invoke\s+name="([^"]+)">(.*?)</invoke>', inner, flags=re.DOTALL | re.IGNORECASE))
+            if len(invokes) > 1:
+                return ParsedResponse(text=visible, tool_call=None, error="Multiple tool calls found.")
+            if len(invokes) == 1:
+                tool_name = invokes[0].group(1).strip()
+                body = invokes[0].group(2)
+                args: dict[str, Any] = {}
+                for pm in re.finditer(r'<parameter\s+name="([^"]+)">(.*?)</parameter>', body, flags=re.DOTALL | re.IGNORECASE):
+                    pname = pm.group(1).strip()
+                    pval_raw = pm.group(2).strip()
+                    try:
+                        args[pname] = json.loads(pval_raw)
+                    except Exception:
+                        args[pname] = pval_raw
+                return ParsedResponse(text=visible, tool_call=ToolCall(name=tool_name, args=args), error=None)
+            # Style B: <tool_name><arg1>v1</arg1></tool_name>
+            direct = list(re.finditer(r"<([a-zA-Z_][a-zA-Z0-9_]*)>(.*?)</\1>", inner, flags=re.DOTALL))
+            if len(direct) > 1:
+                return ParsedResponse(text=visible, tool_call=None, error="Multiple tool calls found.")
+            if len(direct) == 1:
+                tool_name = direct[0].group(1).strip()
+                body = direct[0].group(2)
+                args = {}
+                for pm in re.finditer(r"<([a-zA-Z_][a-zA-Z0-9_]*)>(.*?)</\1>", body, flags=re.DOTALL):
+                    pname = pm.group(1).strip()
+                    pval_raw = pm.group(2).strip()
+                    try:
+                        args[pname] = json.loads(pval_raw)
+                    except Exception:
+                        args[pname] = pval_raw
+                return ParsedResponse(text=visible, tool_call=ToolCall(name=tool_name, args=args), error=None)
         return ParsedResponse(
-            text=text.strip(), 
-            tool_call=None, 
-            error=None)
+            text=text.strip(),
+            tool_call=None,
+            error=None,
+        )
     
     visible_text = text[:start].strip()
-    payload_start = start + len(start_marker)
+    payload_slice = text[start + len(start_marker):]
+    ws_skip = len(payload_slice) - len(payload_slice.lstrip())
+    payload_start = start + len(start_marker) + ws_skip
     decoder = json.JSONDecoder()
-    
+
     try:
-        payload, consumed = decoder.raw_decode(
-            text[payload_start:]
-        )
-    except(json.JSONDecodeError, TypeError) as exc:
+        payload, consumed = decoder.raw_decode(text[payload_start:])
+    except (json.JSONDecodeError, TypeError, ValueError):
         return ParsedResponse(
-            text=visible_text, 
-            tool_call=None, 
-            error="Malformed JSON in tool call."
+            text=visible_text,
+            tool_call=None,
+            error="Malformed JSON in tool call.",
         )
-    remaining = text[payload_start + consumed:]
+    remaining = text[payload_start + consumed:].lstrip()
 
     if not remaining.startswith(end_marker):
         return ParsedResponse(
-            text=visible_text, 
-            tool_call=None, 
-            error="Missing end marker for tool call."
+            text=visible_text,
+            tool_call=None,
+            error="Missing end marker for tool call.",
+        )
+    if not isinstance(payload, dict) or not isinstance(payload.get("name"), str) or not isinstance(payload.get("args"), dict):
+        return ParsedResponse(
+            text=visible_text,
+            tool_call=None,
+            error="Tool call JSON must be an object with string 'name' and object 'args'.",
         )
     trailing = remaining[len(end_marker):].strip()
 
     if start_marker in trailing:
         return ParsedResponse(
-            text=visible_text, 
-            tool_call=None, 
-            error="Multiple tool calls found."
+            text=visible_text,
+            tool_call=None,
+            error="Multiple tool calls found.",
         )
-    combined_text = "".join(part for part in (visible_text, trailing) if part)
+    combined_text = "\n".join(part for part in (visible_text, trailing) if part)
     return ParsedResponse(
-        text=combined_text, 
-        tool_call=ToolCall(name=payload.get("name"), args=payload.get("args")), 
-        error=None
+        text=combined_text,
+        tool_call=ToolCall(name=payload["name"], args=payload["args"]),
+        error=None,
     )
-
-    end = text.find(end_marker, start + len(start_marker))
     
 
 

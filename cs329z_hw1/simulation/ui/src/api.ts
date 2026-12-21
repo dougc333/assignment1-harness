@@ -40,7 +40,7 @@ export function startRun(params: {
   })
 }
 
-export function stopRun(runId: string): Promise<{ ok: boolean }> {
+export function stopRun(runId: string): Promise<{ ok: boolean; run_id?: string; summary?: RunSummary }> {
   return requestJson(`/api/runs/${encodeURIComponent(runId)}/stop`, { method: 'POST' })
 }
 

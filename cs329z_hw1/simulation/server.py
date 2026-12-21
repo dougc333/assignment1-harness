@@ -79,26 +79,51 @@ DEFAULT_RUNS_DIR = REPO_ROOT / "runs"
 UI_DIST_DIR = Path(__file__).resolve().parent / "ui" / "dist"
 
 
+class RunStopped(Exception):
+    """Raised when the user requests stopping an active simulation run."""
+
+
 class DirectOpenAILM:
     """OpenAI-compatible LM drop-in for local dev with DeepSeek / Nous."""
 
-    def __init__(self, *, api_key: str, base_url: str, model: str, max_tokens: int = 2000) -> None:
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str,
+        model: str,
+        max_tokens: int = 2000,
+        stop_event: Optional[threading.Event] = None,
+        live_run: Optional["LiveRun"] = None,
+    ) -> None:
         from openai import OpenAI
 
         self.model = model
         self.max_tokens = max_tokens
+        self._stop_event = stop_event
         self._client = OpenAI(api_key=api_key, base_url=base_url, timeout=120, max_retries=3)
+        if live_run is not None:
+            live_run.register_client(self._client)
         self.calls = 0
         self.cached_calls = 0
         self.cost_usd = 0.0
 
     def __call__(self, messages: list[dict[str, Any]]) -> str:
-        resp = self._client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            max_tokens=self.max_tokens,
-            temperature=0.0,
-        )
+        if self._stop_event is not None and self._stop_event.is_set():
+            raise RunStopped()
+        try:
+            resp = self._client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                max_tokens=self.max_tokens,
+                temperature=0.0,
+            )
+        except Exception:
+            if self._stop_event is not None and self._stop_event.is_set():
+                raise RunStopped()
+            raise
+        if self._stop_event is not None and self._stop_event.is_set():
+            raise RunStopped()
         self.calls += 1
         usage = getattr(resp, "usage", None)
         if usage is not None:
@@ -134,10 +159,32 @@ def _direct_provider_config(model_override: Optional[str] = None) -> Optional[tu
     return None
 
 
-def _make_direct_agent_factory(adapters, api_key: str, base_url: str, model: str):
+def _make_direct_agent_factory(
+    adapters,
+    api_key: str,
+    base_url: str,
+    model: str,
+    live_run: Optional["LiveRun"] = None,
+):
+    stop_event = live_run.stop_event if live_run is not None else None
+
     def factory(persona: Persona):
-        lm = DirectOpenAILM(api_key=api_key, base_url=base_url, model=model, max_tokens=2000)
-        aux = DirectOpenAILM(api_key=api_key, base_url=base_url, model=model, max_tokens=1500)
+        lm = DirectOpenAILM(
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            max_tokens=2000,
+            stop_event=stop_event,
+            live_run=live_run,
+        )
+        aux = DirectOpenAILM(
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            max_tokens=1500,
+            stop_event=stop_event,
+            live_run=live_run,
+        )
 
         def make_session(config):
             return adapters.run_agent_session(lm, None, dataclasses.replace(config, aux_lm=aux))
@@ -327,6 +374,45 @@ class LiveRun:
         self.judge_views: dict[str, dict[str, Any]] = {}
         self.history: list[dict[str, Any]] = []
         self.subscribers: list[queue.Queue] = []
+        self.active_clients: list[Any] = []
+        self.futures: list[Any] = []
+        self._done_emitted = False
+
+    def register_client(self, client: Any) -> None:
+        with self.lock:
+            self.active_clients.append(client)
+
+    def emit_done_once(self) -> None:
+        with self.lock:
+            if self._done_emitted:
+                return
+            self._done_emitted = True
+            status = self.status
+        self.emit("run_done", {"status": status, "summary": self.summary()})
+
+    def request_stop(self) -> None:
+        self.stop_event.set()
+        to_close: list[Any] = []
+        stopped_pids: list[str] = []
+        with self.lock:
+            if self.status == "running":
+                self.status = "stopped"
+            for fut in self.futures:
+                fut.cancel()
+            to_close = list(self.active_clients)
+            self.active_clients.clear()
+            for pid, phase in list(self.phases.items()):
+                if phase in ("queued", "conversing", "checking", "judging"):
+                    self.phases[pid] = "stopped"
+                    stopped_pids.append(pid)
+        for client in to_close:
+            try:
+                client.close()
+            except Exception:
+                pass
+        for pid in stopped_pids:
+            self.emit("phase", {"persona_id": pid, "phase": "stopped"})
+        self.emit_done_once()
 
     def emit(self, event_type: str, data: dict[str, Any]) -> None:
         payload = {"type": event_type, "ts": time.time(), **data}
@@ -567,7 +653,7 @@ class SimState:
         adapters = importlib.import_module(self.adapters_module)
         direct_cfg = _direct_provider_config(lr.model)
         if direct_cfg:
-            factory = _make_direct_agent_factory(adapters, *direct_cfg)
+            factory = _make_direct_agent_factory(adapters, *direct_cfg, live_run=lr)
         else:
             factory = adapter_agent_factory(adapters, lr.model)
 
@@ -582,8 +668,22 @@ class SimState:
             make_session, agent_lms = factory(persona)
             if direct_cfg:
                 api_key, base_url, model_name = direct_cfg
-                user_lm = DirectOpenAILM(api_key=api_key, base_url=base_url, model=model_name, max_tokens=1000)
-                judge_lm = DirectOpenAILM(api_key=api_key, base_url=base_url, model=model_name, max_tokens=2500)
+                user_lm = DirectOpenAILM(
+                    api_key=api_key,
+                    base_url=base_url,
+                    model=model_name,
+                    max_tokens=1000,
+                    stop_event=lr.stop_event,
+                    live_run=lr,
+                )
+                judge_lm = DirectOpenAILM(
+                    api_key=api_key,
+                    base_url=base_url,
+                    model=model_name,
+                    max_tokens=2500,
+                    stop_event=lr.stop_event,
+                    live_run=lr,
+                )
             else:
                 user_lm = make_user_lm(persona)
                 judge_lm = make_judge_lm(persona)
@@ -646,6 +746,9 @@ class SimState:
                                     },
                                 )
                             user.hear(result.text, result.status)
+                    except RunStopped:
+                        session_record.ending = "stopped"
+                        break
                     except (NotImplementedError, BudgetExceeded) as exc:
                         record.error = traceback.format_exc()
                         session_record.ending = "agent_error"
@@ -654,6 +757,9 @@ class SimState:
                             {"persona_id": persona.id, "session": index + 1, "error": str(exc)},
                         )
                     except Exception:
+                        if lr.stop_event.is_set():
+                            session_record.ending = "stopped"
+                            break
                         record.error = traceback.format_exc()
                         session_record.ending = "agent_error"
                         lr.emit(
@@ -673,12 +779,16 @@ class SimState:
                                     },
                                 )
                             session_record.transcript = tr
-                    if record.error:
+                    if record.error or lr.stop_event.is_set():
                         break
             finally:
                 shutil.rmtree(memory_out, ignore_errors=True)
                 shutil.copytree(memory_dir, memory_out)
                 shutil.rmtree(root, ignore_errors=True)
+
+            if lr.stop_event.is_set():
+                lr.set_phase(persona.id, "stopped")
+                return None
 
             # Programmatic checks
             lr.set_phase(persona.id, "checking")
@@ -706,8 +816,18 @@ class SimState:
                 )
                 try:
                     record.judge = judge_record(persona, record, judge_lm)
+                except RunStopped:
+                    lr.set_phase(persona.id, "stopped")
+                    return None
                 except Exception:
+                    if lr.stop_event.is_set():
+                        lr.set_phase(persona.id, "stopped")
+                        return None
                     record.judge = JudgeResult(False, f"Judge raised: {traceback.format_exc()}", "")
+
+            if lr.stop_event.is_set():
+                lr.set_phase(persona.id, "stopped")
+                return None
 
             record.success = record.error is None and not record.failed_checks and bool(record.judge and record.judge.passed)
             record.seconds = round(time.time() - start, 2)
@@ -748,7 +868,18 @@ class SimState:
 
         try:
             with ThreadPoolExecutor(max_workers=lr.concurrency) as pool:
-                results = list(pool.map(run_one, lr.personas))
+                futures = [pool.submit(run_one, p) for p in lr.personas]
+                with lr.lock:
+                    lr.futures = futures
+                results: list[Optional[ConversationRecord]] = []
+                for fut in futures:
+                    if fut.cancelled():
+                        continue
+                    try:
+                        results.append(fut.result())
+                    except Exception:
+                        if not lr.stop_event.is_set():
+                            raise
             finished = [r for r in results if r is not None]
             if finished:
                 (lr.out_dir / "summary.txt").write_text(format_table(finished) + "\n", encoding="utf-8")
@@ -757,7 +888,7 @@ class SimState:
             lr.status = "error"
             lr.emit("run_error", {"error": str(exc)})
         finally:
-            lr.emit("run_done", {"status": lr.status, "summary": lr.summary()})
+            lr.emit_done_once()
 
     def rescore(self, run_id: str, persona_id: Optional[str] = None) -> dict[str, Any]:
         run_dir = self.runs_dir / run_id
@@ -924,8 +1055,8 @@ def make_handler(state: SimState):
                 if lr is None:
                     self._send_json({"error": "Run not active"}, status=404)
                     return
-                lr.stop_event.set()
-                self._send_json({"ok": True, "run_id": run_id})
+                lr.request_stop()
+                self._send_json({"ok": True, "run_id": run_id, "summary": lr.summary()})
                 return
 
             m_rescore = re.match(r"^/api/runs/([^/]+)/rescore$", path)

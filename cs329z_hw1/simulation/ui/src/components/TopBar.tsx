@@ -8,6 +8,7 @@ interface TopBarProps {
   checkedPersonaIds: Set<string>
   totalPersonas: number
   isLaunching: boolean
+  isStopping: boolean
   isRescoring: boolean
   onSelectRun: (runId: string) => void
   onStartRun: (opts: { model: string; concurrency: number; salt: string }) => void
@@ -23,6 +24,7 @@ export function TopBar({
   checkedPersonaIds,
   totalPersonas,
   isLaunching,
+  isStopping,
   isRescoring,
   onSelectRun,
   onStartRun,
@@ -127,8 +129,8 @@ export function TopBar({
         )}
 
         {isRunning ? (
-          <button className="btn btn-danger" onClick={onStopRun}>
-            ■ Stop Run
+          <button className="btn btn-danger" disabled={isStopping} onClick={onStopRun}>
+            {isStopping ? 'Stopping…' : '■ Stop Run'}
           </button>
         ) : (
           <div className="launch-group">
